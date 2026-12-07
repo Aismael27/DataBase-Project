@@ -225,7 +225,7 @@ const formValues = form => Object.fromEntries(new FormData(form));
   is the record's id, while the text box is just for searching.
 */
 const pickerHtml = (collection, fieldName) =>
-  `<span class="pick"><input data-c="${collection}" placeholder="Type to search ${collection}"><select name="${fieldName}"><option value="">Select…</option></select></span>`;
+  `<span class="pick"><input data-c="${collection}" placeholder="search ${collection}"><select name="${fieldName}"><option value="">Select…</option></select></span>`;
 
 // Brings every picker inside `root` to life: typing in the box reloads the dropdown from
 // /api/search. Call this after writing any HTML that contains a picker.
@@ -332,7 +332,7 @@ const views = {
         ? `<table><tr><th>player</th>${schema.stats.map(stat => `<th>${labelText(stat)}</th>`).join('')}</tr>${rows.map(([side, player]) =>
             `<tr data-id="${player.id}"><td>${side}: ${escapeHtml(player.player_name)}</td>${schema.stats.map(stat =>
               `<td><input type="number" min="0" value="0" data-k="${stat}" style="width:76px"></td>`).join('')}</tr>`).join('')}</table>`
-        : '<p>Choose both teams to enter player stats. Players on each team are added automatically.</p>';
+        : '<p>Choose teams to enter stats</p>';
     };
 
     form.home_team_id.onchange = form.away_team_id.onchange = handle(drawRoster);
@@ -427,6 +427,63 @@ const views = {
     });
   },
 
+  // Player stats: career totals, then the player's line in every game they played.
+  async stats() {
+    el('#view').innerHTML = `<form id="f"><label>Player${pickerHtml('players', 'player_id')}</label><button class="go">Show stats</button></form><div id="out"></div>`;
+    activatePickers(el('#view'));
+
+    el('#f').onsubmit = handle(async () => {
+      const playerId = formValues(el('#f')).player_id;
+      if (!playerId) throw new Error('Choose a player first. Type a name to find them.');
+      const report = await api('/api/stats/' + playerId);
+
+      // One row of career totals, one column per stat.
+      const totalsTable = `<table><tr><th>games played</th>${schema.stats.map(stat => `<th>${labelText(stat)}</th>`).join('')}</tr>`
+        + `<tr><td>${report.totals.games_played}</td>${schema.stats.map(stat => `<td>${report.totals[stat]}</td>`).join('')}</tr></table>`;
+
+      // Then the same stats game by game, newest first.
+      const gamesTable = report.games.length
+        ? `<table><tr><th>date</th><th>opponent</th><th>score</th><th>competition</th>${schema.stats.map(stat => `<th>${labelText(stat)}</th>`).join('')}</tr>`
+          + report.games.map(game =>
+            `<tr><td>${game.date ? new Date(game.date).toLocaleDateString() : ''}</td><td>${escapeHtml(game.opponent)}</td><td>${escapeHtml(game.score)}</td><td>${escapeHtml(game.competition)}</td>${schema.stats.map(stat => `<td>${game[stat]}</td>`).join('')}</tr>`).join('')
+          + `</table>`
+        : '<p>No games recorded for this player yet.</p>';
+
+      el('#out').innerHTML = `<div class="scroll">${totalsTable}</div><div class="scroll">${gamesTable}</div>`;
+      const who = [report.player.team, report.player.primary_position].filter(Boolean).join(' · ');
+      showMessage(`${report.player.player_name}${who ? ' — ' + who : ''}: ${report.totals.games_played} game(s) played`);
+    });
+  },
+
+  // Leaderboard: players, or whole teams, ranked by the weighted rating.
+  async leaderboard() {
+    el('#view').innerHTML = `<form id="f"><label>Rank<select name="kind"><option value="players">Players</option><option value="teams">Teams</option></select></label><label>League (leave blank for all)${pickerHtml('leagues', 'league_id')}</label><button class="go">Show leaderboard</button></form><div id="out" class="scroll"></div>`;
+    activatePickers(el('#view'));
+
+    el('#f').onsubmit = handle(async () => {
+      const chosen = formValues(el('#f'));
+      const query = chosen.league_id ? '?league_id=' + encodeURIComponent(chosen.league_id) : '';
+      const board = await api(`/api/leaderboard/${chosen.kind}${query}`);
+
+      if (!board.rows.length) {
+        el('#out').innerHTML = '';
+        return showMessage('No stats recorded yet, so there is nothing to rank.', true);
+      }
+
+      // Rank and name first, then the rating, then the totals it was worked out from.
+      const columns = ['rank', 'name', 'belongs_to', 'games_played', 'rating', 'rating_per_game']
+        .concat(chosen.kind === 'teams' ? ['players_used'] : [])
+        .concat(schema.stats);
+      el('#out').innerHTML = `<table><tr>${columns.map(key => `<th>${labelText(key)}</th>`).join('')}</tr>`
+        + board.rows.map(row => `<tr>${columns.map(key => `<td>${escapeHtml(row[key])}</td>`).join('')}</tr>`).join('')
+        + `</table>`;
+
+      // Say out loud what the ranking is based on, so nobody has to guess.
+      const weights = Object.entries(board.weights).map(([stat, weight]) => `${labelText(stat)} ${weight}`).join(', ');
+      showMessage(`${board.rows.length} ${chosen.kind}${board.league ? ' in ' + board.league : ''}, ranked by: ${weights}`);
+    });
+  },
+
   // Winner: pick a game and show the result on the scoreboard.
   async winner() {
     el('#view').innerHTML = `<form id="f"><label>Game${pickerHtml('games', 'game_id')}</label><button class="go">Find winner</button></form><div id="out"></div>`;
@@ -469,7 +526,7 @@ const views = {
 /* ----- tabs and startup ----- */
 
 // The sidebar: the key is the view function's name, the value is the button text.
-const TABS = { register: 'Register', play: 'Play game', update: 'Update', transfer: 'Transfer player', search: 'Search', winner: 'Winner', remove: 'Delete' };
+const TABS = { register: 'Register', play: 'Play game', update: 'Update', transfer: 'Transfer player', search: 'Search', stats: 'Player stats', leaderboard: 'Leaderboard', winner: 'Winner', remove: 'Delete' };
 
 // Switches to one screen: highlight its tab, clear the last one, then let it draw itself.
 async function showView(name) {

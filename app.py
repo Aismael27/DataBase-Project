@@ -1,26 +1,18 @@
 import math
 import os
-import re
 from datetime import datetime, timezone
-
 from bson import ObjectId
 from bson.decimal128 import Decimal128
-from dotenv import load_dotenv
 from flask import Flask, jsonify, request, send_from_directory
 from flask.json.provider import DefaultJSONProvider
-from pymongo import MongoClient
 from werkzeug.exceptions import HTTPException
+
+import queries
 
 
 # setup
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-load_dotenv(os.path.join(BASE_DIR, ".env")) # the connection details live in .env, which is never committed
-
-MONGO_URI = os.environ.get("MONGO_URI")
-if not MONGO_URI:
-    raise SystemExit("MONGO_URI is not set. Copy .env.example to .env and put your MongoDB Atlas connection string in it.")
-DB_NAME = os.environ.get("DB_NAME", "soccer")
 
 
 class MongoJSON(DefaultJSONProvider): # teaches flask how to write mongo's own types into json
@@ -39,15 +31,6 @@ class MongoJSON(DefaultJSONProvider): # teaches flask how to write mongo's own t
 
 app = Flask(__name__)
 app.json = MongoJSON(app)
-try: # a mongodb+srv:// address is looked up here and now, so a typo in it fails at startup
-    client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
-except Exception as e:
-    raise SystemExit(f"MONGO_URI could not be used: {e}\nCheck the connection string in .env.")
-db = client[DB_NAME]
-
-
-def collection(name): # shorthand for one mongo collection
-    return db[name]
 
 
 # schema
@@ -80,6 +63,17 @@ ENTITIES = {
 }
 PICKER_EXTRA = {"players": "team", "teams": "country", "championships": "season"} # shown next to the name in the pickers
 STAT_FIELDS = ["goals", "assists", "passes_completed", "saves", "fouls", "tackles", "dribbles"]
+
+RATING_WEIGHTS = {
+    "goals": 5.0,
+    "assists": 3.0,
+    "saves": 2.0,
+    "tackles": 1.0,
+    "dribbles": 0.5,
+    "passes_completed": 0.02, # fifty completed passes are worth one point
+    "fouls": -1.0,
+}
+LEADERBOARD_KINDS = ("players", "teams")
 UPDATABLE = ("players", "teams", "coaches")
 DELETABLE = ("players", "coaches")
 
@@ -101,12 +95,20 @@ def on_error(error): # every error leaves as json, so the UI always has somethin
     return jsonify(error=str(error)), 500
 
 
-# helpers
+# checking what was submitted
 
 def get_entity(collectionName): # returns the schema entry for one collection, or raises a 404
     if collectionName not in ENTITIES:
         raise ApiError(404, "Unknown collection")
     return ENTITIES[collectionName]
+
+
+def text_fields(entity): # the field names worth matching a keyword against
+    toReturn = []
+    for fieldName, fieldType in entity["f"].items():
+        if fieldType == "s":
+            toReturn.append(fieldName)
+    return toReturn
 
 
 def to_object_id(value): # turns a 24 character id string from the UI into a mongo ObjectId
@@ -134,7 +136,7 @@ def clean_value(fieldName, fieldType, value): # validates one submitted field an
     if fieldType.startswith("r:"): # a reference, so check the document it points at really exists
         referencedCollection = fieldType[2:]
         objectId = to_object_id(value)
-        if not collection(referencedCollection).find_one({"_id": objectId}, {"_id": 1}):
+        if not queries.record_exists(referencedCollection, objectId):
             raise ApiError(400, f"{fieldName}: record not found in {referencedCollection}")
         return objectId
     return str(value).strip()
@@ -159,6 +161,8 @@ def to_number(value): # turns one stat box from the UI into a number, counting a
     return number
 
 
+# turning documents into what the UI wants
+
 def serialize_doc(doc): # swaps mongo's _id for a plain string 'id' the UI can put in a form
     toReturn = {"id": str(doc["_id"])}
     for key, value in doc.items():
@@ -177,15 +181,12 @@ def add_names_and_labels(collectionName, docs): # replaces reference ids (team_i
 
     namesById = {} # field name -> {id of the referenced document: its name}
     for fieldName, referencedCollection in references.items():
-        nameField = ENTITIES[referencedCollection]["name"]
         wantedIds = set()
         for doc in docs:
             if doc.get(fieldName):
                 wantedIds.add(doc[fieldName])
-        lookup = {}
-        for referenced in collection(referencedCollection).find({"_id": {"$in": list(wantedIds)}}, {nameField: 1}):
-            lookup[referenced["_id"]] = referenced.get(nameField)
-        namesById[fieldName] = lookup
+        nameField = ENTITIES[referencedCollection]["name"]
+        namesById[fieldName] = queries.names_by_id(referencedCollection, nameField, wantedIds)
 
     toReturn = []
     for doc in docs:
@@ -209,9 +210,7 @@ def describe_game(game): # adds the team names, the winner and a picker label to
     for teamId in (homeId, awayId):
         if teamId:
             wantedIds.append(teamId)
-    teamNames = {}
-    for team in collection("teams").find({"_id": {"$in": wantedIds}}, {"team_name": 1}):
-        teamNames[team["_id"]] = team.get("team_name")
+    teamNames = queries.names_by_id("teams", "team_name", wantedIds)
     home = teamNames.get(homeId, "Unknown team")
     away = teamNames.get(awayId, "Unknown team")
 
@@ -247,18 +246,6 @@ def describe_game(game): # adds the team names, the winner and a picker label to
     return toReturn
 
 
-def id_conditions(keyword): # lets the search box take a record id as well as a keyword
-    if re.fullmatch(r"[0-9a-fA-F]{24}", keyword):
-        return [{"_id": ObjectId(keyword)}]
-    return []
-
-
-def keyword_query(conditions, keyword): # a blank keyword lists everything, otherwise match any one condition
-    if not keyword:
-        return {}
-    return {"$or": conditions}
-
-
 # routes
 
 @app.get("/")
@@ -273,9 +260,8 @@ def schema(): # tells the UI which entities, fields and stats exist, so it can b
 
 @app.get("/api/roster/<teamId>")
 def roster(teamId): # returns the players on one team, used to build the stats table on the play game screen
-    players = collection("players").find({"team_id": to_object_id(teamId)}, {"player_name": 1})
     toReturn = []
-    for player in players.sort("player_name", 1).limit(80):
+    for player in queries.players_on_team(to_object_id(teamId)):
         toReturn.append({"id": str(player["_id"]), "player_name": player.get("player_name")})
     return jsonify(toReturn)
 
@@ -288,8 +274,7 @@ def register(collectionName): # registers one new player / team / coach / league
     for fieldName, fieldType in entity["f"].items():
         doc[fieldName] = clean_value(fieldName, fieldType, body.get(fieldName))
     doc["source"] = "app" # so rows added here can be told apart from the imported ones
-    inserted = collection(collectionName).insert_one(doc)
-    return jsonify(id=str(inserted.inserted_id))
+    return jsonify(id=str(queries.insert(collectionName, doc)))
 
 
 @app.post("/api/games/play")
@@ -303,7 +288,7 @@ def play(): # saves one game, then a stats row for every player on both teams
     championshipId = clean_value("championship_id", "r:championships", body.get("championship_id"))
     championship = None
     if championshipId:
-        championship = collection("championships").find_one({"_id": championshipId})
+        championship = queries.find_by_id("championships", championshipId)
 
     try:
         if body.get("date"):
@@ -335,8 +320,8 @@ def play(): # saves one game, then a stats row for every player on both teams
     for row in (body.get("stats") or []):
         givenStats[str(row.get("player_id"))] = row
 
-    players = list(collection("players").find({"team_id": {"$in": [homeId, awayId]}}))
-    collection("games").insert_one(game) # this is what puts _id on game, which the stats rows point at
+    players = queries.players_on_teams([homeId, awayId])
+    game["_id"] = queries.insert("games", game) # the stats rows point back at this id
 
     stats = []
     for player in players:
@@ -355,9 +340,9 @@ def play(): # saves one game, then a stats row for every player on both teams
 
     try:
         if stats:
-            collection("stats").insert_many(stats)
+            queries.insert_stats(stats)
     except Exception:
-        collection("games").delete_one({"_id": game["_id"]}) # don't leave a game behind with no stats
+        queries.delete_game(game["_id"]) # don't leave a game behind with no stats
         raise
 
     toReturn = describe_game(game)
@@ -370,12 +355,12 @@ def transfer(): # moves one player to a different team and returns a message for
     body = request.get_json(silent=True) or {}
     playerId = require_value("player_id", "r:players", body.get("player_id"))
     teamId = require_value("team_id", "r:teams", body.get("team_id"))
-    player = collection("players").find_one({"_id": playerId})
-    team = collection("teams").find_one({"_id": teamId})
+    player = queries.find_by_id("players", playerId)
+    team = queries.find_by_id("teams", teamId)
     if player.get("team_id") == teamId:
         raise ApiError(400, f"{player.get('player_name')} already plays for {team.get('team_name')}")
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    collection("players").update_one({"_id": playerId}, {"$set": {"team_id": teamId, "team_as_of": today}})
+    queries.move_player_to_team(playerId, teamId, today)
     return jsonify(message=f"{player.get('player_name')} moved to {team.get('team_name')}")
 
 
@@ -383,42 +368,139 @@ def transfer(): # moves one player to a different team and returns a message for
 def search(collectionName): # searches one collection by keyword and returns rows ready for the results table
     keyword = request.args.get("q", "").strip()
     limit = min(int(request.args.get("limit") or 100), 100)
-    pattern = re.compile(re.escape(keyword), re.IGNORECASE)
 
-    if collectionName == "games": # games have no name field, so match on team, competition, season or stage
-        teamIds = []
-        for team in collection("teams").find({"team_name": pattern}, {"_id": 1}).limit(500):
-            teamIds.append(team["_id"])
-        conditions = [
-            {"home_team_id": {"$in": teamIds}},
-            {"away_team_id": {"$in": teamIds}},
-            {"competition_name": pattern},
-            {"season": pattern},
-            {"stage": pattern},
-        ] + id_conditions(keyword)
-        games = collection("games").find(keyword_query(conditions, keyword))
+    if collectionName == "games":
         toReturn = []
-        for game in games.sort("date", -1).limit(limit): # newest first
+        for game in queries.search_games(keyword, limit):
             toReturn.append(describe_game(game))
         return jsonify(toReturn)
 
     entity = get_entity(collectionName)
-    conditions = []
-    for fieldName, fieldType in entity["f"].items():
-        if fieldType == "s": # only text fields are worth matching a keyword against
-            conditions.append({fieldName: pattern})
-    conditions += id_conditions(keyword)
-    found = collection(collectionName).find(keyword_query(conditions, keyword))
-    docs = list(found.sort(entity["name"], 1).limit(limit))
+    docs = queries.search(collectionName, text_fields(entity), entity["name"], keyword, limit)
     return jsonify(add_names_and_labels(collectionName, docs))
 
 
 @app.get("/api/winner/<gameId>")
 def winner(gameId): # looks up one game and reports who won it
-    game = collection("games").find_one({"_id": to_object_id(gameId)})
+    game = queries.find_by_id("games", to_object_id(gameId))
     if not game:
         raise ApiError(404, "Game not found")
     return jsonify(describe_game(game))
+
+
+@app.get("/api/stats/<playerId>")
+def player_stats(playerId): # one player's career totals, and their line in every game they played
+    objectId = to_object_id(playerId)
+    player = queries.find_by_id("players", objectId)
+    if not player:
+        raise ApiError(404, "Player not found")
+
+    lines = queries.player_stat_lines(objectId)
+    totals = queries.player_career_totals(objectId, STAT_FIELDS)
+
+    wantedIds = set() # every team named on this screen, looked up in one query
+    if player.get("team_id"):
+        wantedIds.add(player["team_id"])
+    for line in lines:
+        for key in ("home_team_id", "away_team_id"):
+            if line["game"].get(key):
+                wantedIds.add(line["game"][key])
+    teamNames = queries.names_by_id("teams", "team_name", wantedIds)
+
+    games = []
+    for line in lines:
+        game = line["game"]
+        home = teamNames.get(game.get("home_team_id"), "Unknown team")
+        away = teamNames.get(game.get("away_team_id"), "Unknown team")
+        if line.get("team_id") == game.get("away_team_id"): # the opponent is whichever side they were not on
+            opponent = home
+        else:
+            opponent = away
+        row = {
+            "date": game.get("date"),
+            "opponent": opponent,
+            "score": f"{game.get('home_score')}-{game.get('away_score')}",
+            "competition": game.get("competition_name"),
+        }
+        for statName in STAT_FIELDS:
+            row[statName] = line.get(statName, 0)
+        games.append(row)
+
+    careerTotals = {"games_played": 0} # zeros rather than a blank table for a player who has not played
+    for statName in STAT_FIELDS:
+        careerTotals[statName] = 0
+    if totals:
+        careerTotals["games_played"] = totals.get("games_played", 0)
+        for statName in STAT_FIELDS:
+            careerTotals[statName] = totals.get(statName, 0)
+
+    return jsonify(
+        player={
+            "id": str(player["_id"]),
+            "player_name": player.get("player_name"),
+            "team": teamNames.get(player.get("team_id")),
+            "primary_position": player.get("primary_position"),
+            "jersey_number": player.get("jersey_number"),
+        },
+        totals=careerTotals,
+        games=games,
+    )
+
+
+@app.get("/api/leaderboard/<kind>")
+def leaderboard(kind): # ranks players, or whole teams, by the weighted rating
+    if kind not in LEADERBOARD_KINDS:
+        raise ApiError(404, "Leaderboard must be players or teams")
+    limit = min(int(request.args.get("limit") or 25), 100)
+
+    leagueId = request.args.get("league_id") or ""
+    teamIds = None # None means every league
+    league = None
+    if leagueId:
+        league = queries.find_by_id("leagues", to_object_id(leagueId))
+        if not league:
+            raise ApiError(404, "League not found")
+        teamIds = queries.team_ids_in_league(league["_id"])
+
+    if kind == "players":
+        found = queries.player_leaderboard(RATING_WEIGHTS, STAT_FIELDS, teamIds, limit)
+    else:
+        found = queries.team_leaderboard(RATING_WEIGHTS, STAT_FIELDS, teamIds, limit)
+
+    wantedIds = set() # the team each ranked player belongs to, named in one query
+    for entry in found:
+        if kind == "players" and entry["player"].get("team_id"):
+            wantedIds.add(entry["player"]["team_id"])
+    teamNames = queries.names_by_id("teams", "team_name", wantedIds)
+
+    rows = []
+    for position, entry in enumerate(found, start=1):
+        if kind == "players":
+            name = entry["player"].get("player_name")
+            belongsTo = teamNames.get(entry["player"].get("team_id"))
+        else:
+            name = entry["team"].get("team_name")
+            belongsTo = entry["team"].get("country")
+        row = {
+            "rank": position,
+            "name": name,
+            "belongs_to": belongsTo,
+            "games_played": entry.get("games_played", 0),
+            "rating": round(entry.get("rating", 0), 2),
+            "rating_per_game": round(entry.get("rating_per_game", 0), 2),
+        }
+        if kind == "teams":
+            row["players_used"] = entry.get("players_used", 0)
+        for statName in STAT_FIELDS:
+            row[statName] = entry.get(statName, 0)
+        rows.append(row)
+
+    return jsonify(
+        kind=kind,
+        league=league.get("league_name") if league else None,
+        weights=RATING_WEIGHTS,
+        rows=rows,
+    )
 
 
 @app.patch("/api/<collectionName>/<recordId>")
@@ -432,8 +514,7 @@ def update(collectionName, recordId): # changes one attribute of a player / team
     if not fieldType:
         raise ApiError(400, "Unknown attribute")
     value = clean_value(fieldName, fieldType, body.get("value"))
-    changed = collection(collectionName).update_one({"_id": to_object_id(recordId)}, {"$set": {fieldName: value}})
-    if not changed.matched_count:
+    if not queries.update_field(collectionName, to_object_id(recordId), fieldName, value):
         raise ApiError(404, "Record not found")
     return jsonify(message=f"Updated {fieldName}")
 
@@ -444,19 +525,19 @@ def delete(collectionName, recordId): # deletes one player or coach and tidies u
     if collectionName not in DELETABLE:
         raise ApiError(400, f"Cannot delete {collectionName}")
     recordObjectId = to_object_id(recordId)
-    if not collection(collectionName).delete_one({"_id": recordObjectId}).deleted_count:
+    if not queries.delete_by_id(collectionName, recordObjectId):
         raise ApiError(404, "Record not found")
     if collectionName == "players":
-        collection("stats").delete_many({"player_id": recordObjectId}) # their stats rows mean nothing now
+        queries.delete_stats_for_player(recordObjectId)
     else:
-        collection("teams").update_many({"coach_id": recordObjectId}, {"$set": {"coach_id": None}}) # teams keep running with no coach
+        queries.remove_coach_from_teams(recordObjectId)
     return jsonify(message=f"Deleted {collectionName[:-1]}")
 
 
 # startup
 
 def detect_coach_field(): # the coaches collection wasn't shared, so work its name field out from a sample document
-    sample = collection("coaches").find_one({}, {"_id": 0})
+    sample = queries.sample_document("coaches")
     if not sample or "coach_name" in sample:
         return
     for fieldName, value in sample.items():
@@ -469,20 +550,20 @@ if __name__ == "__main__":
     if not os.path.exists(os.path.join(BASE_DIR, "index.html")):
         raise SystemExit(f"index.html not found. Put it in the same folder as app.py ({BASE_DIR}).")
     try:
-        client.admin.command("ping")
-        collectionNames = db.list_collection_names()
+        queries.ping()
+        collectionNames = queries.collection_names()
         detect_coach_field()
     except Exception as e:
         raise SystemExit(f"Could not connect to MongoDB Atlas: {e}\n"
                          "Check MONGO_URI, the database user's password, and that your current "
                          "IP address is in the cluster's Network Access list.")
-    print(f"Connected to MongoDB Atlas. Database '{DB_NAME}' has collections: {sorted(collectionNames) or 'none'}")
+    print(f"Connected to MongoDB Atlas. Database '{queries.DB_NAME}' has collections: {sorted(collectionNames) or 'none'}")
     missing = []
     for name in list(ENTITIES) + ["games", "stats"]:
         if name not in collectionNames:
             missing.append(name)
     if missing:
-        print(f"WARNING: these collections were not found: {missing}. Check that DB_NAME ('{DB_NAME}') is correct.")
-    port = int(os.environ.get("PORT", 3000))
+        print(f"WARNING: these collections were not found: {missing}. Check that DB_NAME ('{queries.DB_NAME}') is correct.")
+    port = int(os.environ.get("PORT", 3000)) # queries.py loaded .env when it was imported
     print(f"Open http://localhost:{port}")
     app.run(port=port)
