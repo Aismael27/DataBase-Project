@@ -1,0 +1,502 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Soccer Tracker</title>
+<link rel="preload" as="style" onload="this.onload=null;this.rel='stylesheet'" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500&family=Barlow+Condensed:wght@600;700&display=swap">
+<style>
+/* Colours and the body font, named once here and reused by every rule below. */
+:root {
+  --ink: #12262e;      /* near black, used for the sidebar and the scoreboard */
+  --chalk: #f4f5f1;    /* off white page background */
+  --teal: #1b6b7e;     /* buttons, the selected tab, success messages */
+  --amber: #f2b134;    /* the big score on the scoreboard */
+  --red: #b3261e;      /* errors and the delete button */
+  --line: #cfd6d2;     /* input borders and table rules */
+  font-family: Barlow, system-ui, sans-serif;
+}
+
+* { box-sizing: border-box }
+
+/* Two columns: a fixed sidebar of tabs, then the screen itself. */
+body {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 210px 1fr;
+  min-height: 100vh;
+  background: var(--chalk);
+  color: var(--ink);
+}
+
+/* ----- sidebar ----- */
+
+nav {
+  background: var(--ink);
+  padding: 20px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+nav h1 {
+  font: 700 28px 'Barlow Condensed', Arial Narrow, sans-serif;
+  color: var(--chalk);
+  margin: 0 8px 16px;
+}
+nav button {
+  background: none;
+  border: 0;
+  color: #b9c9cf;
+  text-align: left;
+  font: inherit;
+  font-weight: 500;
+  padding: 9px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+nav button:hover { color: #fff }
+nav button[aria-current=true] { background: var(--teal); color: #fff } /* the tab you are on */
+
+/* ----- the screen ----- */
+
+main { padding: 28px 32px; max-width: 1000px; min-width: 0 }
+h2 { font: 700 32px 'Barlow Condensed', Arial Narrow, sans-serif; margin: 0 0 6px }
+
+/* The status line under the title. Its class is swapped between ok and bad. */
+#msg { min-height: 1.5em; margin: 0 0 14px; font-weight: 500 }
+.ok { color: var(--teal) }
+.bad { color: var(--red) }
+
+/* ----- forms ----- */
+
+/* Fields flow into as many columns as fit, so no screen needs its own layout. */
+form {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 14px;
+  align-items: end;
+}
+label {
+  display: grid;
+  gap: 4px;
+  font-size: 14px;
+  font-weight: 500;
+  text-transform: capitalize; /* field names are stored as player_name, shown as "Player Name" */
+}
+.pick { display: grid; gap: 4px } /* the search box and dropdown of one picker, stacked */
+input, select {
+  font: inherit;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #fff;
+  width: 100%;
+  text-transform: none; /* undo the capitalize above, which would otherwise hit typed text */
+}
+:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px }
+
+.go {
+  background: var(--teal);
+  color: #fff;
+  border: 0;
+  padding: 10px 16px;
+  border-radius: 4px;
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+.danger { background: var(--red) } /* added to .go on the delete button */
+
+/* ----- tables ----- */
+
+.scroll { overflow-x: auto; margin-top: 16px } /* wide stat tables scroll instead of squashing */
+table { border-collapse: collapse; width: 100%; background: #fff; font-size: 14px }
+th, td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap }
+th { text-transform: capitalize }
+
+/* ----- the scoreboard shown after a game ----- */
+
+.board {
+  background: var(--ink);
+  color: var(--chalk);
+  padding: 20px 24px;
+  border-radius: 6px;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr; /* home name | score | away name */
+  gap: 16px;
+  align-items: center;
+  text-align: center;
+  margin-top: 20px;
+}
+.board b { font: 700 64px 'Barlow Condensed', Arial Narrow, sans-serif; color: var(--amber); letter-spacing: 2px }
+.board span { font: 600 24px 'Barlow Condensed', Arial Narrow, sans-serif }
+.board p { grid-column: 1/-1; margin: 0; font-weight: 500 } /* the winner line, across the full width */
+
+/* On a narrow screen the sidebar becomes a row of tabs above the content. */
+@media (max-width: 720px) {
+  body { grid-template-columns: 1fr }
+  nav { flex-direction: row; flex-wrap: wrap }
+  nav h1 { width: 100%; margin-bottom: 6px }
+  main { padding: 20px 16px }
+}
+</style>
+</head>
+<body>
+<nav><h1>Soccer Tracker</h1></nav>
+<main><h2 id="title"></h2><p id="msg" role="status">Loading…</p><div id="view"></div></main>
+
+<!-- Loaded first and on its own, so it can report a syntax error in the main script below. -->
+<script>window.addEventListener('error', e => { document.getElementById('msg').textContent = 'Script error: ' + e.message; });</script>
+
+<script>
+/*
+  Soccer Stats Tracker - the whole front end.
+
+  There is no framework. The page is one <nav> of tabs and one empty <div id="view">.
+  Clicking a tab runs the matching function in `views`, which writes that screen's form
+  into #view and attaches its submit handler. Every screen talks to the Flask API in
+  app.py over fetch, and the API answers in JSON.
+
+  The forms are not hard coded: on startup we fetch /api/schema, which lists each entity,
+  its fields and their types, and the fields are built from that. Adding a field in app.py
+  makes it appear here with no change to this file.
+*/
+
+let schema; // {entities: {players: {name, f: {field: type}}, ...}, stats: [...]} - fetched on startup
+
+const el = selector => document.querySelector(selector);
+
+// Escapes anything from the database before it goes into innerHTML, so a team named
+// "<script>" is shown as text rather than run as code.
+const escapeHtml = text => String(text ?? '').replace(/[&<>"]/g, character =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[character]));
+
+// Turns a stored field name into a readable label: team_id -> "team", player_name -> "player name".
+const labelText = fieldName => fieldName.replace(/_id$/, '').replace(/_/g, ' ');
+
+// The singular word for each collection, used on buttons and in messages.
+const SINGULAR = { players: 'player', teams: 'team', coaches: 'coach', leagues: 'league', championships: 'championship' };
+
+// Fields that are useful to the code but not worth a column in the results table.
+const HIDDEN_COLUMNS = new Set(['id', 'label', 'source', 'external_id', 'competition_ids']);
+
+
+/* ----- talking to the server ----- */
+
+// Calls one API endpoint and returns the parsed JSON, or throws with the server's own
+// error message so the screen can show it.
+async function api(url, method = 'GET', body) {
+  const response = await fetch(url, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || response.statusText);
+  return result;
+}
+
+// Writes the status line under the title: teal when things worked, red when they did not.
+const showMessage = (text, isError) => {
+  el('#msg').textContent = text;
+  el('#msg').className = isError ? 'bad' : 'ok';
+};
+
+// Wraps a handler so a thrown error becomes a red message instead of a silent failure,
+// and so submitting a form never reloads the page.
+const handle = fn => async event => {
+  if (event && event.preventDefault) event.preventDefault();
+  try {
+    await fn(event);
+  } catch (error) {
+    showMessage(error.message, true);
+  }
+};
+
+// Collects every named input in a form into a plain object ready to send as JSON.
+const formValues = form => Object.fromEntries(new FormData(form));
+
+
+/* ----- the search-as-you-type picker ----- */
+
+/*
+  A picker is how you choose an existing record. It is a text box to filter with, plus a
+  <select> of matches. Only the select carries the form field name, so what gets submitted
+  is the record's id, while the text box is just for searching.
+*/
+const pickerHtml = (collection, fieldName) =>
+  `<span class="pick"><input data-c="${collection}" placeholder="Type to search ${collection}"><select name="${fieldName}"><option value="">Select…</option></select></span>`;
+
+// Brings every picker inside `root` to life: typing in the box reloads the dropdown from
+// /api/search. Call this after writing any HTML that contains a picker.
+function activatePickers(root) {
+  root.querySelectorAll('input[data-c]').forEach(input => {
+    const select = input.nextElementSibling;
+    let timer;
+
+    const loadOptions = async () => {
+      const rows = await api(`/api/search/${input.dataset.c}?limit=25&q=${encodeURIComponent(input.value)}`);
+      select.innerHTML = '<option value="">Select…</option>' +
+        rows.map(row => `<option value="${row.id}">${escapeHtml(row.label)}</option>`).join('');
+      select.dispatchEvent(new Event('change')); // lets the play screen reload its roster
+    };
+
+    // Wait until typing pauses, so holding a key down is not one request per letter.
+    input.oninput = () => {
+      clearTimeout(timer);
+      timer = setTimeout(handle(loadOptions), 250);
+    };
+    handle(loadOptions)(); // fill the dropdown once, before anything is typed
+  });
+}
+
+
+/* ----- form building blocks ----- */
+
+// One input for one field, chosen by the field's type from /api/schema:
+// 'r:<collection>' becomes a picker, 'n' a number box, 's' a required text box.
+const inputFor = (fieldName, fieldType, name = fieldName) => fieldType.startsWith('r:')
+  ? pickerHtml(fieldType.slice(2), name)
+  : `<input name="${name}" type="${fieldType === 'n' ? 'number' : 'text'}" step="any" ${fieldType === 's' ? 'required' : ''}>`;
+
+// That input with its label around it.
+const labeledField = (fieldName, fieldType) => `<label>${labelText(fieldName)}${inputFor(fieldName, fieldType)}</label>`;
+
+// The "Type" dropdown several screens open with: player / team / coach and so on.
+const typeSelect = collections =>
+  `<label>Type<select id="ent">${collections.map(collection => `<option value="${collection}">${SINGULAR[collection] || collection}</option>`).join('')}</select></label>`;
+
+// The big dark scoreboard, used by both the play and winner screens.
+const scoreboard = game =>
+  `<div class="board"><span>${escapeHtml(game.home_name)}</span><b>${game.home_score ?? '?'} – ${game.away_score ?? '?'}</b><span>${escapeHtml(game.away_name)}</span><p>${['Draw', 'Not recorded'].includes(game.winner) ? game.winner : 'Winner: ' + escapeHtml(game.winner)}</p></div>`;
+
+
+/* ----- the screens -----
+   One function per tab. Each writes its own form into #view and wires up its submit. */
+
+const views = {
+
+  // Register: pick a type, fill in that entity's fields, insert one new record.
+  async register() {
+    el('#view').innerHTML = `<form id="f">${typeSelect(Object.keys(SINGULAR))}<span id="fl" style="display:contents"></span><button class="go">Register</button></form>`;
+
+    // Which fields to show depends on the type chosen, so they are drawn separately.
+    const drawFields = () => {
+      const collection = el('#ent').value;
+      el('#fl').innerHTML = Object.entries(schema.entities[collection].f)
+        .map(([fieldName, fieldType]) => labeledField(fieldName, fieldType)).join('');
+      activatePickers(el('#fl'));
+    };
+
+    el('#ent').onchange = drawFields;
+    drawFields();
+
+    el('#f').onsubmit = handle(async () => {
+      const collection = el('#ent').value;
+      await api('/api/register/' + collection, 'POST', formValues(el('#f')));
+      showMessage(`Registered new ${SINGULAR[collection]}`);
+      drawFields(); // clears the form, ready for the next one
+    });
+  },
+
+  // Play game: save the game, plus a stats row for every player on both teams.
+  async play() {
+    const numberField = (name, label, extra = '') => `<label>${label}<input name="${name}" type="number" min="0" ${extra} required></label>`;
+
+    el('#view').innerHTML = `<form id="f">
+      <label>Home team${pickerHtml('teams', 'home_team_id')}</label>
+      <label>Away team${pickerHtml('teams', 'away_team_id')}</label>
+      <label>Championship${pickerHtml('championships', 'championship_id')}</label>
+      <label>Kick-off<input name="date" type="datetime-local" required></label>
+      ${numberField('home_score', 'Home score')}${numberField('away_score', 'Away score')}${numberField('duration', 'Duration (min)')}${numberField('home_possession', 'Home possession %', 'step="any" max="100"')}
+      <div id="st" class="scroll" style="grid-column:1/-1"></div>
+      <button class="go">Save game and stats</button></form><div id="out"></div>`;
+
+    const form = el('#f');
+    activatePickers(form);
+
+    // Default the kick-off box to now. datetime-local wants local time, so the time zone
+    // offset is subtracted before trimming the ISO string down to "YYYY-MM-DDTHH:MM".
+    form.date.value = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+
+    // Rebuilds the stats table whenever either team changes: one row per player on both
+    // teams, one number box per stat. The player ids ride along in data-id.
+    const drawRoster = async () => {
+      const rows = [];
+      for (const [side, teamId] of [['Home', form.home_team_id.value], ['Away', form.away_team_id.value]]) {
+        if (teamId) {
+          for (const player of await api('/api/roster/' + teamId)) rows.push([side, player]);
+        }
+      }
+      el('#st').innerHTML = rows.length
+        ? `<table><tr><th>player</th>${schema.stats.map(stat => `<th>${labelText(stat)}</th>`).join('')}</tr>${rows.map(([side, player]) =>
+            `<tr data-id="${player.id}"><td>${side}: ${escapeHtml(player.player_name)}</td>${schema.stats.map(stat =>
+              `<td><input type="number" min="0" value="0" data-k="${stat}" style="width:76px"></td>`).join('')}</tr>`).join('')}</table>`
+        : '<p>Choose both teams to enter player stats. Players on each team are added automatically.</p>';
+    };
+
+    form.home_team_id.onchange = form.away_team_id.onchange = handle(drawRoster);
+
+    form.onsubmit = handle(async () => {
+      const body = formValues(form);
+      body.date = new Date(body.date).toISOString(); // the server stores UTC
+      // Read every stat box back out of the table, one entry per player row.
+      body.stats = [...form.querySelectorAll('#st tr[data-id]')].map(row => ({
+        player_id: row.dataset.id,
+        ...Object.fromEntries([...row.querySelectorAll('input')].map(box => [box.dataset.k, box.value])),
+      }));
+      const game = await api('/api/games/play', 'POST', body);
+      showMessage(`Game saved with ${game.stats_saved} player stat rows.`);
+      el('#out').innerHTML = scoreboard(game);
+    });
+  },
+
+  // Update: change one attribute of one player, team or coach.
+  async update() {
+    el('#view').innerHTML = `<form id="f">${typeSelect(['players', 'teams', 'coaches'])}<span id="rp" style="display:contents"></span><label>Attribute<select id="fld"></select></label><label>New value<span id="val" style="display:contents"></span></label><button class="go">Save change</button></form>`;
+
+    // The "new value" box has to match the type of whichever attribute is selected,
+    // so a team_id attribute gets a picker rather than a text box.
+    const drawValueInput = () => {
+      const collection = el('#ent').value;
+      const fieldName = el('#fld').value;
+      el('#val').innerHTML = inputFor(fieldName, schema.entities[collection].f[fieldName], 'value');
+      activatePickers(el('#val'));
+    };
+
+    // Changing the type changes both which record you pick and which attributes exist.
+    const drawRecordAndAttributes = () => {
+      const collection = el('#ent').value;
+      el('#rp').innerHTML = `<label>Record${pickerHtml(collection, 'rid')}</label>`;
+      activatePickers(el('#rp'));
+      el('#fld').innerHTML = Object.keys(schema.entities[collection].f)
+        .map(fieldName => `<option value="${fieldName}">${labelText(fieldName)}</option>`).join('');
+      drawValueInput();
+    };
+
+    el('#ent').onchange = drawRecordAndAttributes;
+    el('#fld').onchange = drawValueInput;
+    drawRecordAndAttributes();
+
+    el('#f').onsubmit = handle(async () => {
+      const values = new FormData(el('#f'));
+      const result = await api(`/api/${el('#ent').value}/${values.get('rid')}`, 'PATCH', {
+        field: el('#fld').value,
+        value: values.get('value'),
+      });
+      showMessage(result.message);
+    });
+  },
+
+  // Transfer: move one player to a different team.
+  async transfer() {
+    el('#view').innerHTML = `<form id="f"><label>Player${pickerHtml('players', 'player_id')}</label><label>New team${pickerHtml('teams', 'team_id')}</label><button class="go">Transfer player</button></form>`;
+    activatePickers(el('#view'));
+
+    el('#f').onsubmit = handle(async () => {
+      const result = await api('/api/transfer', 'POST', formValues(el('#f')));
+      showMessage(result.message);
+    });
+  },
+
+  // Search: keyword search over one collection, shown as a table.
+  async search() {
+    el('#view').innerHTML = `<form id="f">${typeSelect(['players', 'coaches', 'teams', 'games', 'championships'])}<label>Keyword<input id="q" placeholder="name, team, country, competition…"></label><button class="go">Search</button></form><div id="out" class="scroll"></div>`;
+
+    el('#f').onsubmit = handle(async () => {
+      const collection = el('#ent').value;
+      const rows = await api(`/api/search/${collection}?q=${encodeURIComponent(el('#q').value)}`);
+      if (!rows.length) {
+        el('#out').innerHTML = '';
+        return showMessage('No matches. Try a shorter keyword.', true);
+      }
+      showMessage(`${rows.length} found${rows.length === 100 ? ' (showing the first 100)' : ''}`);
+
+      // Games get a fixed set of columns; every other collection shows whatever fields
+      // came back, minus the ones that are only useful to the code.
+      const columns = collection === 'games'
+        ? ['date', 'home_name', 'home_score', 'away_score', 'away_name', 'winner', 'competition_name', 'season', 'stage']
+        : Object.keys(rows[0]).filter(key => !HIDDEN_COLUMNS.has(key));
+
+      const cellValue = (row, key) => key === 'date'
+        ? (row[key] ? new Date(row[key]).toLocaleDateString() : '')
+        : row[key];
+
+      el('#out').innerHTML = `<table><tr>${columns.map(key => `<th>${labelText(key)}</th>`).join('')}</tr>${rows.map(row =>
+        `<tr>${columns.map(key => `<td>${escapeHtml(cellValue(row, key))}</td>`).join('')}</tr>`).join('')}</table>`;
+    });
+  },
+
+  // Winner: pick a game and show the result on the scoreboard.
+  async winner() {
+    el('#view').innerHTML = `<form id="f"><label>Game${pickerHtml('games', 'game_id')}</label><button class="go">Find winner</button></form><div id="out"></div>`;
+    activatePickers(el('#view'));
+
+    el('#f').onsubmit = handle(async () => {
+      const gameId = formValues(el('#f')).game_id;
+      if (!gameId) throw new Error('Choose a game first. Type a team or competition to find it.');
+      el('#out').innerHTML = scoreboard(await api('/api/winner/' + gameId));
+      showMessage('');
+    });
+  },
+
+  // Delete: remove a player (and their stats) or a coach, after confirming.
+  async remove() {
+    el('#view').innerHTML = `<form id="f">${typeSelect(['players', 'coaches'])}<span id="rp" style="display:contents"></span><button class="go danger">Delete</button></form>`;
+
+    const drawRecordPicker = () => {
+      el('#rp').innerHTML = `<label>Record${pickerHtml(el('#ent').value, 'rid')}</label>`;
+      activatePickers(el('#rp'));
+    };
+
+    el('#ent').onchange = drawRecordPicker;
+    drawRecordPicker();
+
+    el('#f').onsubmit = handle(async () => {
+      const select = el('#rp select');
+      // Confirm by the name the user can see, not by the id.
+      const chosenLabel = select.value && select.selectedOptions[0].text;
+      if (!chosenLabel) throw new Error('Choose a record first');
+      if (!confirm(`Delete ${chosenLabel}? This cannot be undone.`)) return;
+      const result = await api(`/api/${el('#ent').value}/${select.value}`, 'DELETE');
+      showMessage(result.message);
+      drawRecordPicker(); // reload the list, so the deleted record is gone from it
+    });
+  },
+};
+
+
+/* ----- tabs and startup ----- */
+
+// The sidebar: the key is the view function's name, the value is the button text.
+const TABS = { register: 'Register', play: 'Play game', update: 'Update', transfer: 'Transfer player', search: 'Search', winner: 'Winner', remove: 'Delete' };
+
+// Switches to one screen: highlight its tab, clear the last one, then let it draw itself.
+async function showView(name) {
+  document.querySelectorAll('nav button').forEach(button => button.setAttribute('aria-current', button.dataset.k === name));
+  el('#title').textContent = TABS[name];
+  showMessage('');
+  el('#view').innerHTML = '';
+  try {
+    await views[name]();
+  } catch (error) {
+    showMessage(error.message, true);
+  }
+}
+
+// Startup: build the tabs, fetch the schema the forms are built from, open the first screen.
+(async () => {
+  el('nav').insertAdjacentHTML('beforeend', Object.entries(TABS)
+    .map(([name, label]) => `<button data-k="${name}">${label}</button>`).join(''));
+  el('nav').onclick = event => event.target.dataset.k && showView(event.target.dataset.k);
+
+  try {
+    schema = await api('/api/schema');
+  } catch (error) {
+    return showMessage('Cannot reach the server (' + error.message + '). Start it with python app.py and open http://localhost:3000 in the browser.', true);
+  }
+  showView('register');
+})();
+</script>
+</body>
+</html>
